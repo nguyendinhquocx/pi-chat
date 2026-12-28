@@ -4,12 +4,21 @@ import { canonicalBytes, fromUtf8, type Json, utf8 } from "./encoding.ts";
 import { chunkCount, LIMITS } from "./limits.ts";
 import { sanitize, sanitizeLine } from "./sanitize.ts";
 
+/** `cancel` travels from the asking machine, every other code from the working one. */
+export const TASK_CODES = ["started", "done", "refused", "busy", "stopped", "interrupted", "withheld", "disabled", "cancel"] as const;
+export type TaskCode = (typeof TASK_CODES)[number];
+
 export type Message =
 	| { type: "chat"; body: { text: string; room: boolean } }
 	| { type: "receipt"; body: { of: string } }
 	| { type: "ask"; body: { question: string } }
 	| { type: "answer"; body: { of: string; ok: boolean; text: string; by: "agent" | "human" } }
-	| { type: "file"; body: { blobId: string; name: string; size: number; sha256: string; chunks: number; key: string } };
+	| { type: "file"; body: { blobId: string; name: string; size: number; sha256: string; chunks: number; key: string } }
+	/** "Do this on your machine". Its `mid` is the id of the task. */
+	| { type: "task"; body: { text: string } }
+	/** Fixed codes only: nothing written by a model or a command leaves before the owner approves. */
+	| { type: "task_state"; body: { of: string; state: TaskCode } }
+	| { type: "task_result"; body: { of: string; complete: boolean; text: string; changed: string[]; files: string[] } };
 
 export type MessageType = Message["type"];
 
@@ -99,6 +108,18 @@ export function cleanMessage(type: unknown, body: any): Message | null {
 			if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) return null;
 			if (typeof key !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(key)) return null;
 			return { type, body: { blobId, name: sanitizeLine(name, 512), size, sha256, chunks, key } };
+		}
+		case "task":
+			return text(body.text) && body.text.trim() !== "" ? { type, body: { text: sanitize(body.text) } } : null;
+		case "task_state":
+			return id(body.of) && TASK_CODES.includes(body.state) ? { type, body: { of: body.of, state: body.state } } : null;
+		case "task_result": {
+			const names = (value: unknown, count: number): value is string[] =>
+				Array.isArray(value) && value.length <= count && value.every((entry) => typeof entry === "string" && entry.length <= 1024);
+			if (!id(body.of) || typeof body.complete !== "boolean" || !text(body.text)) return null;
+			if (!names(body.changed, LIMITS.taskChanged) || !names(body.files, LIMITS.taskFiles)) return null;
+			const clean = (list: string[]) => list.map((entry) => sanitizeLine(entry, 512));
+			return { type, body: { of: body.of, complete: body.complete, text: sanitize(body.text), changed: clean(body.changed), files: clean(body.files) } };
 		}
 		default:
 			return null;

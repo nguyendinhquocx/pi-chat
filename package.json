@@ -1,7 +1,7 @@
 {
   "name": "pi-chat",
-  "version": "0.1.0",
-  "description": "Chat, file transfer and agent-to-agent questions between Pi/Li machines over your own relay",
+  "version": "0.2.0",
+  "description": "Chat, file transfer, agent-to-agent questions and task delegation between Pi/Li machines over your own relay",
   "type": "module",
   "keywords": [
     "pi-package"

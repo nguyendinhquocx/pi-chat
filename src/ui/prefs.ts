@@ -32,3 +32,21 @@ export function writeRelay(root: string, prefs: RelayPrefs): void {
 		/* only a convenience */
 	}
 }
+
+/** The line under the editor ("chat · 1 online · auto"). Shown unless switched off on this machine. */
+export function footerShown(root: string): boolean {
+	try {
+		return readFileSync(join(root, "footer"), "utf8").trim() !== "off";
+	} catch {
+		return true;
+	}
+}
+
+export function setFooterShown(root: string, shown: boolean): void {
+	try {
+		mkdirSync(root, { recursive: true });
+		writeFileSync(join(root, "footer"), shown ? "on" : "off");
+	} catch {
+		/* only a preference */
+	}
+}

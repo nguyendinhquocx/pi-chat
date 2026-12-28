@@ -1,6 +1,6 @@
 # pi-chat
 
-Chat, send files and let agents ask each other, right inside [Pi](https://github.com/badlogic/pi-mono) or Li. For a few people who know each other, on different networks, with no VPN. Messages are encrypted between machines and pass through a small relay that one of you runs on their own Cloudflare account.
+Chat, send files, let agents ask each other and hand work to each other's agent, right inside [Pi](https://github.com/badlogic/pi-mono) or Li. For a few people who know each other, on different networks, with no VPN. Messages are encrypted between machines and pass through a small relay that one of you runs on their own Cloudflare account.
 
 [Tiếng Việt](README.vi.md)
 
@@ -51,13 +51,16 @@ A group needs **one relay**, set up once by the person who creates the group. Ev
 | Send a quick message | `/c hello` when there is one other machine |
 | Pick who gets it | `/c bob hello`, `/c all hello` |
 | Send a screenshot | type `/c note`, paste with Alt+V, press Enter |
-| Send a file | `/chat` → **Send a file** (10 MB max), with an optional note |
+| Send files | `/chat` → **Send a file**, drop one or several files (10 MB each), with an optional note |
 | Ask their agent | tell yours: "use chat to ask bob what his login route is" |
 | Approve or decline a card | `/ok <number>`, `/no <number>`, `/ok <number> <your own answer>` |
+| Have the agent rewrite it | `/r <number> shorter and friendlier` |
+| Hand over a task | `/t bob run the tests` (name optional with one other machine) |
 | Stop or resume receiving | `/chat off`, `/chat on` |
 | Ask before acting, or not | `/chat ask`, `/chat auto` |
 | Choose what their agent may read | `/chat` → **Folders the agent can read** |
 | Switch language | `/chat` → **Language** |
+| Hide the line under the editor | `/chat` → **Footer line** |
 
 In the menu, ↑↓ wraps around, Enter opens, Tab flips a switch, Esc goes back one step.
 
@@ -68,6 +71,18 @@ If the other person is offline, messages, files and questions wait in the mailbo
 ![One agent asking another](docs/images/agent.png)
 
 Your agent has a `chat` tool. On the other machine a separate, **read-only** helper answers: it can list, search and read files, and it sees the conversation of the window the person used last. It cannot write files or run commands. It uses that person's model, so it spends their quota.
+
+### Delegating a task
+
+![Approving a result before it leaves](docs/images/task.png)
+
+A question only reads. A **task** runs commands and edits files on the other machine, so it is off until you turn on **Task delegation** in `/chat`, on both machines.
+
+1. Send it: `/t bob run the tests and send me the log`, or tell your agent. A task your agent writes waits for your `/ok` first.
+2. Bob reads it and types `/ok`. A separate agent session does the work in the folder his Pi is open in, without seeing his conversation. `/no` stops it.
+3. Bob reads the report and the files to be attached. `/ok` sends them, `/r` asks for a rewrite, `/no` keeps them.
+
+**Accepting a task lets the other person run commands on your machine.** There is no sandbox: a command can read anything your account can read and send it anywhere, without going through the result card. Your other extensions (including command guards) are not loaded in that session. Read the whole task before `/ok`, and only share a group with people you would hand your keyboard to.
 
 ## Read this before you leave it on `auto`
 
@@ -90,7 +105,8 @@ Use `auto` only with people you trust. Otherwise run `/chat ask`.
 
 - One group per machine. Only the group owner invites and removes. If the owner loses that machine, create a new group.
 - When the Cloudflare free quota runs out, the relay stops until the next day. On a paid plan, usage above the quota is billed to the relay owner.
-- `/chat`, `/c`, `/ok` and `/no` may collide with another extension's commands; Pi then adds a `:2` suffix.
+- One delegated task runs at a time, for at most 30 minutes. A task cut off by a closed window is not restarted.
+- `/chat`, `/c`, `/ok`, `/no`, `/t` and `/r` may collide with another extension's commands; Pi then adds a `:2` suffix.
 
 ## Development
 
@@ -100,7 +116,7 @@ pnpm test
 pnpm typecheck
 ```
 
-`src/protocol` is the shared wire format, `relay/` the Worker, `src/client` and `src/ui` chat and interface, `src/files` file transfer, `src/agent` questions between agents.
+`src/protocol` is the shared wire format, `relay/` the Worker, `src/client` and `src/ui` chat and interface, `src/files` file transfer, `src/agent` questions and tasks between agents.
 
 ## License
 

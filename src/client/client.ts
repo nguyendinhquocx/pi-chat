@@ -296,9 +296,9 @@ export class RoomClientImpl implements RoomClient {
 				elsewhere: this.elsewhere,
 			};
 		}
-		const { members, owner } = this.membership && this.membership.groupId === group.groupId
-			? { members: this.membership.members, owner: this.membership.owner }
-			: this.deriveMembers(group);
+		// The verified copy only while it matches the log on disk: another window may have removed somebody.
+		const verified = this.currentMembership();
+		const { members, owner } = verified ?? this.deriveMembers(group);
 		const peers: Peer[] = Object.entries(members).map(([pub, name]) => ({
 			pub,
 			name,
@@ -1041,7 +1041,7 @@ export class RoomClientImpl implements RoomClient {
 		const { crypto, identity } = await this.ensureCrypto();
 		const fresh = this.store.group();
 		if (!fresh) return;
-		let members = this.membership && this.membership.groupId === fresh.groupId ? this.membership.members : this.deriveMembers(fresh).members;
+		let members = this.currentMembership()?.members ?? this.deriveMembers(fresh).members;
 		const result = openMail(crypto, identity, frame.sealed, {
 			groupId: fresh.groupId,
 			from: frame.from,
@@ -1085,6 +1085,9 @@ export class RoomClientImpl implements RoomClient {
 				data = { of: mail.body.of, ok: mail.body.ok, text: mail.body.text, by: mail.body.by };
 				break;
 			case "file":
+			case "task":
+			case "task_state":
+			case "task_result":
 				data = { ...mail.body };
 				break;
 			default:

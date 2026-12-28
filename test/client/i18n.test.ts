@@ -179,6 +179,7 @@ test("the whole root menu in English", async () => {
 		"Approval settings: auto",
 		`Folders the agent can read: 1`,
 		"Receiving: On",
+		"Footer line: On",
 		EN_ROW,
 		"Leave group",
 	]);

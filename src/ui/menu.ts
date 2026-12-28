@@ -12,7 +12,7 @@ const VISIBLE = 12;
 const LANGUAGE_ROWS = Object.values(MESSAGES).map((m) => m.language);
 
 const SWITCH_PREFIXES = Object.values(MESSAGES).flatMap((m) =>
-	[m.menu.receiving, m.settings.ask, m.settings.answer, m.settings.file].map((name) => `${name}: `),
+	[m.menu.receiving, m.menu.tasks, m.menu.footer, m.settings.ask, m.settings.answer, m.settings.file].map((name) => `${name}: `),
 );
 
 /** Rows whose value changes in place. */

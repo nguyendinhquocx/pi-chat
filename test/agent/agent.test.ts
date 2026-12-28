@@ -303,3 +303,40 @@ test("credential shapes are hidden", () => {
 	for (const secret of ["abcdefghijklmnop", "hunter2222", "p4ss", "ghp_abc"]) assert.ok(!out.includes(secret), secret);
 	assert.equal(looksSecret("route /auth/login đổi chưa"), false);
 });
+
+test("/r rewrites a draft with the owner's feedback; /ok sends the rewritten one, also in auto", async () => {
+	const { relay, an, binh } = await pair();
+	binh.machine.client.setApproval("answer", "confirm");
+	binh.setModel((request) => say(String(request.messages[0].content).includes("owner_feedback") ? "bản gọn" : "bản dài dòng"));
+	const pending = an.tool({ action: "ask", to: "binh", question: "có gì hay" });
+	const question = await binh.card("ask");
+	await binh.approve(question.number);
+	await waitFor(() => binh.machine.store.draft(question.item.key), "first draft");
+
+	// Switched back to auto: a rewrite the owner asked for is still theirs to check.
+	binh.machine.client.setApproval("answer", "auto");
+	const handler = binh.feature.cards!.find((c) => c.kinds.includes("ask"))!;
+	const card = { number: question.number, item: question.item };
+	assert.equal(handler.canRevise!(card), true);
+	await handler.revise!(card, "ngắn lại");
+	await waitFor(() => binh.machine.store.draft(question.item.key)?.text === "bản gọn", "rewritten draft");
+	await settle(relay);
+	assert.equal(itemsOf(an.machine, "answer").length, 0);
+	assert.match(binh.requests.at(-1).messages[0].content, /bản dài dòng[\s\S]*ngắn lại/);
+
+	await binh.approve(question.number);
+	assert.match(await pending, /bản gọn/);
+});
+
+test("/r on a question awaiting approval gives the waiting tool the feedback; nothing is sent", async () => {
+	const { relay, an, binh } = await pair();
+	an.machine.client.setApproval("ask", "confirm");
+	const pending = an.tool({ action: "ask", to: "binh", question: "hỏi cụt" });
+	const card = await an.card("out_ask");
+	const handler = an.feature.cards!.find((c) => c.kinds.includes("out_ask"))!;
+	await handler.revise!({ number: card.number, item: card.item }, "lịch sự hơn");
+	assert.match(await pending, /hỏi cụt[\s\S]*lịch sự hơn/);
+	assert.equal(an.sent.length, 0);
+	await settle(relay);
+	assert.equal(itemsOf(binh.machine, "ask").length, 0);
+});

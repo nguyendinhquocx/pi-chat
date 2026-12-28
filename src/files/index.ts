@@ -8,7 +8,7 @@
  * from the blob that stays on the relay.
  */
 import { createHash, randomBytes } from "node:crypto";
-import {
+import { existsSync,
 	closeSync,
 	copyFileSync,
 	fsyncSync,
@@ -839,6 +839,19 @@ async function shareFile(host: RoomHost, peer: Peer, path: string, note = "", co
 	}
 }
 
+const MAX_BATCH = 10;
+
+/**
+ * One path, or several as a terminal writes them when files are dropped on it: separated by
+ * spaces, quoted when they contain one. A whole line naming an existing file is that one file.
+ */
+export function splitPaths(typed: string): string[] {
+	const whole = stripPathQuotes(typed);
+	if (existsSync(whole)) return [whole];
+	const parts = [...typed.matchAll(/"([^"]+)"|'([^']+)'|([^\s;]+)/g)].map((m) => m[1] ?? m[2] ?? m[3]!);
+	return parts.length > 1 ? parts : [whole];
+}
+
 async function sendMenu(host: RoomHost): Promise<void | "close"> {
 	// Recipient, then path: Esc goes back one step, a bad path asks again.
 	for (;;) {
@@ -859,9 +872,12 @@ async function sendMenu(host: RoomHost): Promise<void | "close"> {
 			const cleanPath = stripPathQuotes(rawPath);
 			if (cleanPath === "") continue;
 
-			let info: InspectedFile;
+			// Every file is checked before the first one leaves.
+			const chosen: InspectedFile[] = [];
 			try {
-				info = await inspectFile(cleanPath);
+				const paths = splitPaths(rawPath);
+				if (paths.length > MAX_BATCH) throw new Error(t().files.tooMany(MAX_BATCH));
+				for (const path of paths) chosen.push(await inspectFile(path));
 			} catch (error) {
 				problem = `${error instanceof Error ? error.message : String(error)}\n`;
 				notify(host, problem.trim(), "error");
@@ -869,19 +885,25 @@ async function sendMenu(host: RoomHost): Promise<void | "close"> {
 			}
 			problem = "";
 
-			let confirmSensitive = false;
-			if (info.sensitive) {
+			let refused = false;
+			for (const info of chosen) {
+				if (!info.sensitive || refused) continue;
 				notify(host, t().files.sensitiveWarning, "warning");
-				const ok = await host.ui.confirm(t().files.sensitiveTitle, t().files.sensitiveConfirm(info.realPath, peer.name));
-				if (!ok) {
-					notify(host, t().files.sensitiveStopped);
-					continue;
-				}
-				confirmSensitive = true;
+				refused = !(await host.ui.confirm(t().files.sensitiveTitle, t().files.sensitiveConfirm(info.realPath, peer.name)));
 			}
-			const note = await host.ui.input(t().files.notePrompt(info.name, fmtSize(info.size), peer.name));
+			if (refused) {
+				notify(host, t().files.sensitiveStopped);
+				continue;
+			}
+			const label = chosen.length === 1 ? chosen[0]!.name : t().files.count(chosen.length);
+			const total = chosen.reduce((sum, info) => sum + info.size, 0);
+			const note = await host.ui.input(t().files.notePrompt(label, fmtSize(total), peer.name));
 			if (note === undefined) continue;
-			return (await shareFile(host, peer, info.realPath, note.trim(), confirmSensitive)) ? "close" : undefined;
+			for (const [index, info] of chosen.entries()) {
+				// The note goes with the first file; a failure stops the rest.
+				if (!(await shareFile(host, peer, info.realPath, index === 0 ? note.trim() : "", info.sensitive))) return;
+			}
+			return "close";
 		}
 	}
 }

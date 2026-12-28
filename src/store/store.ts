@@ -6,10 +6,11 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { t } from "../i18n/index.ts";
 import type { ClientCrypto, Identity } from "../protocol/crypto.ts";
+import type { TaskCode } from "../protocol/messages.ts";
 import { LIMITS } from "../protocol/limits.ts";
 import { isName } from "../protocol/sanitize.ts";
 import type { SignedRecord } from "../protocol/membership.ts";
-import { ageMs, createRecord, isAlive, listNames, readRecord, removeRecord, sweepTemps } from "./fs.ts";
+import { ageMs, createRecord, isAlive, listNames, readRecord, removeDir, removeRecord, sweepTemps } from "./fs.ts";
 
 export type ApprovalKey = "ask" | "answer" | "file";
 export type Approval = "auto" | "confirm";
@@ -26,12 +27,19 @@ export interface GroupState {
 	approvals: Record<ApprovalKey, Approval>;
 	/** Folders the helper may read besides the open one; the home folder when never set. */
 	readRoots?: string[];
+	/** Task delegation, both directions. Missing = off. */
+	tasks?: boolean;
 	/** Open invites; only the owner machine has any. */
 	invites: { inviteId: string; secret: string; expiresAt: number }[];
 	log: SignedRecord[];
 }
 
-export type ItemKind = "chat" | "ask" | "answer" | "file" | "join" | "out_ask" | "out_file";
+export type ItemKind =
+	| "chat" | "ask" | "answer" | "file" | "join" | "out_ask" | "out_file"
+	/** From another machine: a task, a status code, a finished task. */
+	| "task" | "task_state" | "task_result"
+	/** Local cards: a task our agent wants to send, a result waiting to leave this machine. */
+	| "out_task" | "out_result";
 
 export interface Item {
 	/** Unique per sender and message, safe as a file name. */
@@ -64,7 +72,7 @@ export interface OutRecord {
 	mid: string;
 	to: string;
 	toName: string;
-	type: "chat" | "receipt" | "ask" | "answer" | "file";
+	type: "chat" | "receipt" | "ask" | "answer" | "file" | "task" | "task_state" | "task_result";
 	/** Plain text for the history view. */
 	preview: string;
 	sealed: string;
@@ -81,6 +89,41 @@ export type OutStatus =
 	| { state: "delivered"; at: number }
 	| { state: "unconfirmed" }
 	| { state: "failed"; code: string };
+
+/** Where a task received by this machine stands. `pending` has no record. */
+export type TaskPhase = "pending" | "running" | "review" | "sending" | "closed";
+
+export interface TaskState {
+	phase: TaskPhase;
+	at: number;
+	/** The process doing the work, while `running`. */
+	pid?: number;
+	/** The folder the owner approved, so a redo runs in the same place. */
+	cwd?: string;
+	/** Running again to redo a report that was waiting for approval. */
+	revising?: boolean;
+	/** Which run holds the task while `running`: an older worker must not act for a newer one. */
+	run?: string;
+	/** The report this state is about; while running, the one to fall back to. */
+	revision?: number;
+	/** The status code the asking machine still has to hear. Stored with the move, so a crash cannot lose it. */
+	announce?: TaskCode;
+}
+
+/** What a finished task wants to send. Written once; `/ok` sends exactly this. */
+export interface TaskResult {
+	text: string;
+	/** False when the work stopped early. */
+	complete: boolean;
+	changed: string[];
+	/** Copies taken when the file was attached. */
+	files: { name: string; path: string; size: number }[];
+	/** The session of the worker, for the owner to look into. */
+	session?: string;
+}
+
+/** How far a task this machine sent has got: 2 started, 3 done and under review, 4 over. */
+export type SentRank = 2 | 3 | 4;
 
 /** `PI_ROOM_HOME` lets two machines be simulated on one computer. */
 export const defaultRoot = (): string => process.env.PI_ROOM_HOME || join(homedir(), ".pi", "agent", "room");
@@ -206,7 +249,7 @@ export class RoomStore {
 		return this.path("mail", `${checked(key, KEY)}.${suffix}`);
 	}
 
-	private generations(key: string, step: Step): number[] {
+	private generations(key: string, step: Step | "state" | "draft" | "result"): number[] {
 		const prefix = `${key}.${step}.`;
 		return listNames(this.path("mail"))
 			.filter((name) => name.startsWith(prefix) && /^\d+$/.test(name.slice(prefix.length)))
@@ -255,8 +298,15 @@ export class RoomStore {
 		return createRecord(this.mail(key, "draft"), draft);
 	}
 
+	/** A rewritten draft replaces the one shown; the newest is what `/ok` sends. */
+	redoDraft(key: string, draft: { text: string; by: "agent" | "human"; files?: string[] }): boolean {
+		const latest = Math.max(1, this.generations(key, "draft")[0] ?? 1);
+		return createRecord(this.mail(key, `draft.${latest + 1}`), draft);
+	}
+
 	draft(key: string): { text: string; by: "agent" | "human"; files?: string[] } | undefined {
-		return readRecord(this.mail(key, "draft"));
+		const latest = this.generations(key, "draft")[0];
+		return readRecord(this.mail(key, latest === undefined ? "draft" : `draft.${latest}`));
 	}
 
 	/** Marks that this window finished showing and dispatching an item. */
@@ -293,6 +343,108 @@ export class RoomStore {
 	/** How many times a step was started for items matching `match` since `since`. */
 	countClaims(step: Step, since: number, match: (item: Item) => boolean): number {
 		return this.items().filter((item) => match(item) && (this.claimOf(item.key, step)?.at ?? 0) >= since).length;
+	}
+
+	// ---- tasks received ----
+
+	/** Every move of a task, oldest first. */
+	taskMoves(key: string): TaskState[] {
+		return this.generations(key, "state")
+			.reverse()
+			.map((generation) => readRecord<TaskState>(this.mail(key, `state.${generation}`)))
+			.filter((state): state is TaskState => state !== undefined);
+	}
+
+	taskState(key: string): TaskState {
+		return this.taskMoves(key).at(-1) ?? { phase: "pending", at: 0 };
+	}
+
+	/**
+	 * Move a task on, only from one of `from`. Each move is the next numbered record, so of two
+	 * windows (approve against cancel, say) exactly one wins and the other sees the new phase.
+	 */
+	moveTask(key: string, from: TaskPhase[], next: Omit<TaskState, "at">, when?: (current: TaskState | undefined) => boolean): boolean {
+		for (;;) {
+			const latest = this.generations(key, "state")[0] ?? 0;
+			const current = latest ? readRecord<TaskState>(this.mail(key, `state.${latest}`)) : undefined;
+			if (!from.includes(current?.phase ?? "pending") || (when && !when(current))) return false;
+			if (createRecord(this.mail(key, `state.${latest + 1}`), { ...next, at: Date.now() } satisfies TaskState)) return true;
+		}
+	}
+
+	/**
+	 * The machine runs one task at a time. A ticket (> 0) when the slot is ours, 0 while a live
+	 * process holds it. A dead holder frees it, although commands it started may still be running.
+	 */
+	takeRunSlot(key: string, pid: number = process.pid): number {
+		const latest = this.runSlotGeneration();
+		if (latest > 0 && this.runHolder() !== undefined) return 0;
+		return createRecord(this.path("slots", `run.${latest + 1}`), { key, pid }) ? latest + 1 : 0;
+	}
+
+	freeRunSlot(ticket: number): void {
+		if (ticket > 0) createRecord(this.path("slots", `run.${ticket}.released`), { at: Date.now() });
+	}
+
+	/** The key of the task being worked on right now. */
+	runHolder(): string | undefined {
+		const latest = this.runSlotGeneration();
+		if (latest === 0 || readRecord(this.path("slots", `run.${latest}.released`))) return undefined;
+		const holder = readRecord<{ key: string; pid: number }>(this.path("slots", `run.${latest}`));
+		return holder && isAlive(holder.pid) ? holder.key : undefined;
+	}
+
+	private runSlotGeneration(): number {
+		return Math.max(0, ...listNames(this.path("slots")).map((name) => Number(/^run\.(\d+)$/.exec(name)?.[1] ?? 0)));
+	}
+
+	/** Revision 1 is the first report; each redo adds one. A revision is written once. */
+	saveResult(key: string, result: TaskResult, revision = 1): boolean {
+		return createRecord(this.mail(key, revision === 1 ? "result" : `result.${revision}`), result);
+	}
+
+	resultRevision(key: string): number {
+		return Math.max(1, this.generations(key, "result")[0] ?? 1);
+	}
+
+	result(key: string, revision = this.resultRevision(key)): TaskResult | undefined {
+		return readRecord<TaskResult>(this.mail(key, revision === 1 ? "result" : `result.${revision}`));
+	}
+
+	/** Part `index` of a result has reached the outbox. */
+	markPart(key: string, index: number): void {
+		createRecord(this.mail(key, `part.${index}`), { at: Date.now() });
+	}
+
+	partSent(key: string, index: number): boolean {
+		return readRecord(this.mail(key, `part.${index}`)) !== undefined;
+	}
+
+	/** Where copies of attached files are kept until they are sent. */
+	outgoingDir(key: string): string {
+		return this.path("outgoing", checked(key, KEY));
+	}
+
+	// ---- tasks sent ----
+
+	/** False when the task already got this far: late and repeated news changes nothing. */
+	advanceSent(mid: string, rank: SentRank, data: unknown = {}): boolean {
+		if (this.sentState(mid).rank >= rank) return false;
+		// Somebody else may have got further meanwhile; then this is old news.
+		return createRecord(this.out(mid, `task.${rank}`), { at: Date.now(), data }) && this.sentState(mid).rank === rank;
+	}
+
+	sentState(mid: string): { rank: 0 | SentRank; data?: any; cancelled: boolean } {
+		const cancelled = readRecord(this.out(mid, "cancel")) !== undefined;
+		for (const rank of [4, 3, 2] as const) {
+			const record = readRecord<{ data?: any }>(this.out(mid, `task.${rank}`));
+			if (record) return { rank, data: record.data, cancelled };
+		}
+		return { rank: 0, cancelled };
+	}
+
+	cancelSent(mid: string): boolean {
+		return createRecord(this.out(mid, "cancel"), { at: Date.now() });
 	}
 
 	// ---- cards ----
@@ -401,6 +553,7 @@ export class RoomStore {
 			if (item.expiresAt <= now && this.outcome(item.key) === undefined) this.close(item.key, "expired");
 			if (item.receivedAt > cutoff || this.outcome(item.key) === undefined || (card !== undefined && card === highestCard)) continue;
 			if (card !== undefined) removeRecord(this.path("cards", String(card)));
+			removeDir(this.path("outgoing", item.key));
 			// The record itself goes last: while it exists a replay is still recognised.
 			const names = listNames(this.path("mail")).filter((name) => name.startsWith(`${item.key}.`) && name !== `${item.key}.json`);
 			for (const name of [...names, `${item.key}.json`]) removeRecord(this.path("mail", name));
@@ -408,7 +561,7 @@ export class RoomStore {
 		for (const record of this.outRecords()) {
 			const state = this.outStatus(record.mid, now).state;
 			if (record.createdAt > cutoff || state === "waiting" || state === "stored") continue;
-			for (const suffix of ["stored", "delivered", "failed", "answered", "json"]) removeRecord(this.out(record.mid, suffix));
+			for (const suffix of ["stored", "delivered", "failed", "answered", "task.2", "task.3", "task.4", "cancel", "json"]) removeRecord(this.out(record.mid, suffix));
 		}
 		for (const dir of ["", "mail", "outbox", "cards"]) sweepTemps(this.path(dir), 60 * 60_000);
 	}

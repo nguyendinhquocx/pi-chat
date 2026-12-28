@@ -31,7 +31,7 @@ import { InviteError, isRelayUrl } from "../protocol/invite.ts";
 import { LIMITS } from "../protocol/limits.ts";
 import { sanitizeLine, isName, normalizeName, suggestName } from "../protocol/sanitize.ts";
 import { createMenu, cursorIndex, type Cursor } from "./menu.ts";
-import { readRelay, writeRelay } from "./prefs.ts";
+import { readRelay, writeRelay, footerShown, setFooterShown } from "./prefs.ts";
 import { itemKey, RoomStore, type Item, type RoomStore as RoomStoreType } from "../store/store.ts";
 import { createRoomClient } from "../client/index.ts";
 import {
@@ -39,6 +39,7 @@ import {
 	approvalWord,
 	entryLines,
 	fit,
+	wrapLine,
 	fmtCountdown,
 	fmtSize,
 	fmtTime,
@@ -202,7 +203,7 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 		const snap = c.snapshot();
 		const line = statusLineFor(snap, pendingCards().length, { star: Date.now() - lastStarAt < 10_000 });
 		try {
-			ctx.ui.setStatus("pi-room", line);
+			ctx.ui.setStatus("pi-room", footerShown(store.root) ? line : undefined);
 		} catch {
 			/* footer gone */
 		}
@@ -239,18 +240,24 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 		}
 	}
 
+	const WRAP_KINDS = new Set(["ask", "task", "out_task", "out_result", "task_result"]);
+
 	function widgetLines(width: number): string[] {
 		const c = ensureClient();
 		const snap = c.snapshot();
-		const lines: string[] = [];
+		const out: string[] = [];
+		const push = (line: string, wrapIt = false) => {
+			if (wrapIt && width > 0) out.push(...wrapLine(line, width));
+			else out.push(fit(line, width));
+		};
 		if (snap.active) {
 			const cards = pendingCards();
-			if (cards.length > 0) lines.push(t().pending.header);
-			for (const card of cards) lines.push(...describeCard(card));
+			if (cards.length > 0) push(t().pending.header);
+			for (const card of cards) for (const line of describeCard(card)) push(line, WRAP_KINDS.has(card.item.kind));
 		}
-		for (const line of liveLines.values()) lines.push(line());
-		if (snap.connection === "connecting" || snap.connection === "reconnecting") lines.push(t().problem.connecting);
-		return lines.map((line) => fit(line, width));
+		for (const line of liveLines.values()) push(line());
+		if (snap.connection === "connecting" || snap.connection === "reconnecting") push(t().problem.connecting);
+		return out;
 	}
 
 	// ---- cards ----
@@ -374,19 +381,43 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 		return [`[${card.number}] ${card.item.name} · ${card.item.kind}`];
 	}
 
-	async function approveCard(card: Card, text?: string, mention = false): Promise<void> {
+	async function approveCard(card: Card, text?: string, mention = false, opts?: { cwd?: string }): Promise<void> {
 		const handler = cardHandler(card.item);
 		if (!handler) {
 			ui.notify(t().pending.unhandled, "warning");
 			return;
 		}
 		try {
-			const result = await handler.approve(card, text);
+			const result = await handler.approve(card, text, opts);
 			ui.notify(result ?? (mention ? t().pending.handled(describeCard(card)[0]!) : t().pending.approved), "info");
 		} catch (error) {
 			ui.notify(errorText(error), "error");
 		}
 		refresh();
+	}
+
+	/** The whole content of a card, for the pending screen. */
+	function detailCard(card: Card): string[] {
+		const lines = cardHandler(card.item)?.detail?.(card);
+		return lines?.length ? lines.map((line) => sanitizeLine(line, 500)) : describeCard(card);
+	}
+
+	/** `/r`: ask for the feedback when none was typed. False when nothing was done. */
+	async function reviseCard(card: Card, typed?: string): Promise<boolean> {
+		const handler = cardHandler(card.item);
+		if (!handler?.revise) {
+			ui.notify(t().command.cannotRevise(card.number), "warning");
+			return false;
+		}
+		const feedback = (typed ?? (await ui.input(t().command.feedbackPrompt)))?.trim();
+		if (!feedback) return false;
+		try {
+			ui.notify((await handler.revise(card, feedback)) ?? "", "info");
+		} catch (error) {
+			ui.notify(errorText(error), "error");
+		}
+		refresh();
+		return true;
 	}
 
 	async function denyCard(card: Card): Promise<void> {
@@ -402,6 +433,14 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 			ui.notify(errorText(error), "error");
 		}
 		refresh();
+	}
+
+	function closedCardMessage(item: Item): string | undefined {
+		try {
+			return cardHandler(item)?.closedMessage?.({ number: store.cardNumber(item.key) ?? 0, item });
+		} catch {
+			return undefined;
+		}
 	}
 
 	// ---- client events ----
@@ -460,7 +499,7 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 	}
 
 	function flushAway(): void {
-		const items = awayBuffer;
+		let items = awayBuffer;
 		awayBuffer = [];
 		if (items.length === 0) return;
 		if (items.length === 1) {
@@ -468,8 +507,11 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 			return;
 		}
 		for (const item of items) {
-			if (item.kind === "ask" || item.kind === "file" || item.kind === "answer") runFeatureItems(item);
+			if (item.kind === "ask" || item.kind === "file" || item.kind === "answer" || item.kind === "task" || item.kind === "task_result" || item.kind === "task_state") runFeatureItems(item);
 		}
+		// Tasks, their states and results write their own lines once checked; never repeat their raw text here.
+		items = items.filter((item) => item.kind !== "task" && item.kind !== "task_state" && item.kind !== "task_result");
+		if (items.length === 0) return refresh();
 		const bySender = new Map<string, number>();
 		let files = 0;
 		const askCards: number[] = [];
@@ -578,6 +620,20 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 				});
 				break;
 			}
+			case "task":
+				if (!featureCardHandler("task")) {
+					ui.entry({ direction: "in", title: `${t().task.inLogTitle(item.name)} · ${when}`, body: String(item.data?.text ?? ""), ts: item.ts });
+				}
+				break;
+			case "task_result":
+				if (!featureCardHandler("task_result")) {
+					ui.entry({ direction: "in", title: `${t().task.resultEntryTitle(item.name)} · ${when}`, body: String(item.data?.text ?? ""), ts: item.ts });
+				}
+				break;
+			case "task_state":
+			case "out_task":
+			case "out_result":
+				break;
 			case "out_ask":
 			case "out_file":
 				break;
@@ -683,6 +739,19 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 
 	// ---- menu flows ----
 
+	/** Ask for a folder until it exists; undefined when the owner steps back. */
+	async function promptFolder(): Promise<string | undefined> {
+		for (;;) {
+			const cwd = ctxRef?.cwd ?? process.cwd();
+			const typed = (await ui.input(t().task.folderPrompt(cwd)))?.trim().replace(/^"|"$/g, "");
+			if (typed === undefined) return undefined;
+			if (typed === "") return cwd;
+			const path = /^[A-Za-z]:$/.test(typed) ? `${typed}\\` : resolve(typed);
+			if (statSync(path, { throwIfNoEntry: false })?.isDirectory()) return path;
+			ui.notify(t().task.folderMissing(typed), "error");
+		}
+	}
+
 	async function pendingFlow(): Promise<void> {
 		for (let handled = 0; ; handled++) {
 			const cards = pendingCards();
@@ -694,11 +763,45 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 			if (!picked) return;
 			const card = cards.find((c) => describeCard(c)[0] === picked);
 			if (!card) return;
+			const extra = (() => {
+				try {
+					return cardHandler(card.item)?.pendingActions?.(card);
+				} catch {
+					return undefined;
+				}
+			})();
+			if (extra && extra.length > 0) {
+				const options = [...extra.map((a) => a.label), t().list.back];
+				const pickedAction = await ui.select(detailCard(card).join("\n"), options, "card");
+				// Esc or Back goes back one level, to the list of cards.
+				if (!pickedAction || pickedAction === t().list.back) continue;
+				const chosen = extra.find((a) => a.label === pickedAction);
+				if (!chosen) return;
+				// The menu closes so the text just written can be read.
+				if (chosen.action === "view") return cardHandler(card.item)?.view?.(card);
+				if (chosen.action === "revise") {
+					if (await reviseCard(card)) return;
+					continue;
+				}
+				if (chosen.action === "approve") await approveCard(card);
+				else if (chosen.action === "deny") await denyCard(card);
+				else {
+					const cwd = await promptFolder();
+					if (cwd !== undefined) await approveCard(card, undefined, false, { cwd });
+				}
+				continue;
+			}
 			const { approve, deny, answerSelf, yourAnswer } = t().pending;
 			const options = [approve, deny];
+			const redo = cardHandler(card.item)?.canRevise?.(card) ? t().pending.revise : undefined;
+			if (redo) options.push(redo);
 			if (card.item.kind === "ask") options.push(answerSelf);
 			options.push(t().list.back);
-			const action = await ui.select(describeCard(card).join("\n"), options, "card");
+			const action = await ui.select(detailCard(card).join("\n"), options, "card");
+			if (redo && action === redo) {
+				await reviseCard(card);
+				continue;
+			}
 			if (action === approve) await approveCard(card);
 			else if (action === deny) await denyCard(card);
 			else if (action === answerSelf) {
@@ -745,6 +848,24 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 					label = t().recent.youSentFile(time, sanitizeLine(String(item.data?.name ?? ""), 50));
 					full = label;
 					break;
+				case "task":
+					label = t().task.inLogTitle(item.name) + `: ${sanitizeLine(String(item.data?.text ?? ""), 60)}`;
+					full = `${t().task.inLogTitle(item.name)} · ${time}\n${String(item.data?.text ?? "")}`;
+					break;
+				case "task_result":
+					label = t().task.resultEntryTitle(item.name) + `: ${sanitizeLine(String(item.data?.text ?? ""), 60)}`;
+					full = `${t().task.resultEntryTitle(item.name)} · ${time}\n${String(item.data?.text ?? "")}`;
+					break;
+				case "out_task":
+					label = t().task.sentLogTitle(nameOfPub(String(item.data?.to ?? ""))) + `: ${sanitizeLine(String(item.data?.text ?? ""), 55)}`;
+					full = label;
+					break;
+				case "out_result":
+					label = t().task.resultTitle(store.cardNumber(item.key) ?? 0, item.name);
+					full = label;
+					break;
+				case "task_state":
+					continue;
 			}
 			rows.push({ label, full, ts: item.receivedAt });
 		}
@@ -916,6 +1037,10 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 		return "close";
 	}
 
+	function taskOpsOf() {
+		return ensureFeatures().find((f) => f.tasks)?.tasks;
+	}
+
 	function featureFileMenu(): MenuEntry | undefined {
 		for (const feature of ensureFeatures()) {
 			const entry = (feature.menu ?? []).find((m) => m.label === t().menu.sendFile && m.visible());
@@ -949,6 +1074,12 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 				run: async () => {
 					ui.notify(words.sendFileUnsupported);
 				},
+			});
+			add({
+				label: words.assignTask,
+				order: 25,
+				visible: () => enabled && taskOpsOf()?.enabled() === true,
+				run: async () => taskOpsOf()?.assignFlow(),
 			});
 			add({
 				label: words.pending,
@@ -1010,6 +1141,28 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 						c.setEnabled(true);
 						ui.notify(words.turnedOn);
 					}
+					refresh();
+				},
+			});
+			add({
+				label: `${words.tasks}: ${taskOpsOf()?.enabled() ? words.on : words.offValue}`,
+				order: 71,
+				visible: () => taskOpsOf() !== undefined,
+				run: async () => {
+					const ops = taskOpsOf();
+					if (!ops) return;
+					const next = !ops.enabled();
+					ops.setEnabled(next);
+					ui.notify(next ? t().task.toggledOn : t().task.toggledOff, next ? "info" : "warning");
+					refresh();
+				},
+			});
+			add({
+				label: `${words.footer}: ${footerShown(store.root) ? words.on : words.offValue}`,
+				order: 72,
+				visible: () => enabled,
+				run: async () => {
+					setFooterShown(store.root, !footerShown(store.root));
 					refresh();
 				},
 			});
@@ -1204,23 +1357,31 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 		return true;
 	}
 
+	const TASK_CARD_KINDS = new Set(["task", "out_task", "out_result", "task_result"]);
+
 	async function pickCardInteractively(approve: boolean): Promise<void> {
 		const cards = pendingCards();
 		if (cards.length === 0) {
 			ui.notify(t().pending.none);
 			return;
 		}
+		const act = async (card: Card) => {
+			if (TASK_CARD_KINDS.has(card.item.kind)) {
+				ui.notify(t().task.needNumber(card.number), "warning");
+				return;
+			}
+			if (approve) await approveCard(card, undefined, true);
+			else await denyCard(card);
+		};
 		if (cards.length === 1) {
-			if (approve) await approveCard(cards[0]!, undefined, true);
-			else await denyCard(cards[0]!);
+			await act(cards[0]!);
 			return;
 		}
 		const picked = await ui.select(approve ? t().pending.whichApprove : t().pending.whichDeny, cards.map((c) => describeCard(c)[0]!));
 		if (!picked) return;
 		const card = cards.find((c) => describeCard(c)[0] === picked);
 		if (!card) return;
-		if (approve) await approveCard(card, undefined, true);
-		else await denyCard(card);
+		await act(card);
 	}
 
 	// ---- registration ----
@@ -1405,7 +1566,7 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 				return;
 			}
 			if (store.outcome(item.key) !== undefined) {
-				ui.notify(t().problem.card_done_elsewhere, "warning");
+				ui.notify(closedCardMessage(item) ?? t().problem.card_done_elsewhere, "warning");
 				return;
 			}
 			if (item.expiresAt <= Date.now()) {
@@ -1439,7 +1600,7 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 				return;
 			}
 			if (store.outcome(item.key) !== undefined) {
-				ui.notify(t().problem.card_done_elsewhere, "warning");
+				ui.notify(closedCardMessage(item) ?? t().problem.card_done_elsewhere, "warning");
 				return;
 			}
 			if (item.expiresAt <= Date.now()) {
@@ -1447,6 +1608,76 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 				return;
 			}
 			await denyCard({ number: n, item });
+		},
+	};
+
+	const reviseCommand: Omit<Command, "description"> = {
+		handler: async (args, ctx) => {
+			if (!guard(ctx)) return;
+			cursors.clear();
+			ensureFeatures();
+			ensureClient().focus();
+			const match = /^(\d+)(?:\s+([\s\S]+))?$/.exec(args.trim());
+			if (!match) return ui.notify(t().command.reviseUsage, "warning");
+			const n = Number(match[1]);
+			const item = store.cardItem(n);
+			if (!item) return ui.notify(t().command.noCard(n), "warning");
+			if (store.outcome(item.key) !== undefined) return ui.notify(closedCardMessage(item) ?? t().problem.card_done_elsewhere, "warning");
+			if (item.expiresAt <= Date.now()) return ui.notify(t().command.expired, "warning");
+			await reviseCard({ number: n, item }, match[2]);
+		},
+	};
+
+	const taskCommand: Omit<Command, "description"> = {
+		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
+			const typed = prefix.trimStart();
+			if (typed.includes(" ")) return null;
+			const others = store.group() ? ensureClient().snapshot().peers.filter((p) => !p.self) : [];
+			const items = others.map((p) => ({ value: p.name, label: p.name, description: p.online ? "online" : "offline" }));
+			const filtered = items.filter((item) => item.value.startsWith(typed));
+			return filtered.length > 0 ? filtered : null;
+		},
+		handler: async (args, ctx) => {
+			if (!guard(ctx)) return;
+			cursors.clear();
+			ensureFeatures();
+			ensureClient().focus();
+			const ops = taskOpsOf();
+			if (!store.group()) {
+				ui.notify(t().command.notInGroup, "warning");
+				return;
+			}
+			if (!ops) {
+				ui.notify(t().pending.unhandled, "warning");
+				return;
+			}
+			const trimmed = args.trim();
+			if (trimmed === "") {
+				const res = await ops.assignFlow();
+				void res;
+				return;
+			}
+			const [, first = "", rest = ""] = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed) ?? [];
+			const others = ensureClient().snapshot().peers.filter((p) => !p.self);
+			const peer = others.find((p) => p.name === first);
+			// With one other machine the name may be left out, as with `/c`.
+			const only = !peer && others.length === 1 ? others[0] : undefined;
+			if (only || rest.trim() !== "") {
+				const sent = only ? await ops.sendHuman(only.name, trimmed) : await ops.sendHuman(first, rest.trim());
+				ui.notify(sent.text, sent.level ?? "info");
+				refresh();
+				return;
+			}
+			// `/t <name>` opens the editor; an unknown name sends nothing.
+			if (!peer) {
+				ui.notify(t().agent.noMachine(first), "warning");
+				return;
+			}
+			const text = await ui.editor(t().task.writeTask(peer.name));
+			if (text === undefined || text.trim() === "") return;
+			const sent = await ops.sendHuman(peer.name, text.trim());
+			ui.notify(sent.text, sent.level ?? "info");
+			refresh();
 		},
 	};
 
@@ -1458,6 +1689,8 @@ export function createRoom(pi: ExtensionAPI, options?: RoomUiOptions): void {
 		pi.registerCommand("c", chat);
 		pi.registerCommand("ok", { ...okCommand, description: t().command.ok });
 		pi.registerCommand("no", { ...noCommand, description: t().command.no });
+		pi.registerCommand("t", { ...taskCommand, description: t().command.task });
+		pi.registerCommand("r", { ...reviseCommand, description: t().command.redo });
 	}
 
 	function switchLanguage(): void {

@@ -28,6 +28,20 @@ const SKIP_DIR = /^(node_modules|\.git|dist|build|target|\.next|\.venv|__pycache
 
 const slashed = (path: string) => path.split(sep).join("/");
 
+/**
+ * The attach_file rules. Keys, credentials and password-like names never; other files of the folder
+ * the owner approved are fine; anything outside it is also judged by the private folder list.
+ */
+export function isPrivateForAttach(realPath: string, project: string, home: string = homedir()): boolean {
+	if (isSensitive(realPath) || PRIVATE_NAME.test(basename(realPath))) return true;
+	const realProject = realOrUndefined(project);
+	// A project opened at home or a drive root vouches for nothing.
+	if (realProject && realProject !== realOrUndefined(home) && parse(realProject).root !== realProject && within(realProject, realPath)) return false;
+	const realHome = realOrUndefined(home);
+	const judged = realHome && within(realHome, realPath) ? relative(realHome, realPath) : realPath;
+	return PRIVATE_DIR.test(slashed(judged));
+}
+
 export function isSensitive(realPath: string): boolean {
 	return SENSITIVE_NAME.test(basename(realPath)) || SENSITIVE_DIR.test(slashed(realPath));
 }

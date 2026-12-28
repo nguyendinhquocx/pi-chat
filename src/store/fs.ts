@@ -55,6 +55,10 @@ export function removeRecord(path: string): void {
 	rmSync(path, { force: true });
 }
 
+export function removeDir(path: string): void {
+	rmSync(path, { recursive: true, force: true });
+}
+
 export function ageMs(path: string, now = Date.now()): number {
 	try {
 		return now - statSync(path).mtimeMs;

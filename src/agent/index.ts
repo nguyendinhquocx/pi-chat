@@ -24,6 +24,8 @@ export interface AgentOptions {
 	/** How long `ask` waits for someone online. */
 	waitMs?: number;
 	pollMs?: number;
+	/** Delegates a task: creates the owner's approval card and returns at once (tasks feature). */
+	onTask?: (to: string, task: string, signal: AbortSignal) => Promise<string>;
 }
 
 const sleep = (ms: number, signal?: AbortSignal) =>
@@ -78,7 +80,7 @@ export function createAgentFeature(host: RoomHost, options: AgentOptions = {}): 
 		);
 	}
 
-	async function answer(item: Item, unattended = false): Promise<void> {
+	async function answer(item: Item, unattended = false, redo?: { draft?: string; feedback: string }): Promise<void> {
 		const ctx = host.context();
 		if (!ctx || helpers.has(item.key)) return;
 		const ticket = store.claim(item.key, "run");
@@ -104,12 +106,15 @@ export function createAgentFeature(host: RoomHost, options: AgentOptions = {}): 
 				thinking: pi.getThinkingLevel(),
 				shared: store.group()?.readRoots,
 				signal: controller.signal,
+				...(redo ? { redo } : {}),
 			});
 			if (store.outcome(item.key) !== undefined) return;
 			if (result.files.length > 0) note(t().agent.helperRead(result.files.join(", ")));
 			// Read the switch again: it may have been turned on while the helper was working.
-			if (approvals().answer === "confirm" || result.outside || looksSecret(result.text)) {
-				if (store.saveDraft(item.key, { text: result.text, by: "agent", files: result.files })) {
+			// Something the owner asked to rewrite is theirs to check again, whatever the switch says.
+			if (redo || approvals().answer === "confirm" || result.outside || looksSecret(result.text)) {
+				const draft = { text: result.text, by: "agent" as const, files: result.files };
+				if (redo?.draft !== undefined ? store.redoDraft(item.key, draft) : store.saveDraft(item.key, draft)) {
 					note(t().agent.draftNote(store.ensureCard(item.key), item.name, result.outside), result.text, true);
 				}
 				return;
@@ -119,7 +124,8 @@ export function createAgentFeature(host: RoomHost, options: AgentOptions = {}): 
 			// Cancelled: `/no` and a typed answer send their own packet, shutdown leaves the card.
 			if (controller.signal.aborted) return;
 			const reason = sanitizeLine(error instanceof Error ? error.message : String(error), 200);
-			await reply(item, false, t().agent.cannotAnswer(reason), "agent").catch(() => undefined);
+			// A failed rewrite leaves the draft and the question as they were.
+			if (!redo) await reply(item, false, t().agent.cannotAnswer(reason), "agent").catch(() => undefined);
 			ui.notify(t().agent.helperFailed(reason), "warning");
 		} finally {
 			clearInterval(watch);
@@ -137,23 +143,43 @@ export function createAgentFeature(host: RoomHost, options: AgentOptions = {}): 
 	const askCards: CardHandler = {
 		kinds: ["ask"],
 		describe({ number, item }) {
-			const question = t().card.ask(number, item.name, sanitizeLine(String(item.data?.question ?? ""), 160));
+			const question = t().card.ask(number, item.name, sanitizeLine(String(item.data?.question ?? ""), 60));
+			if (store.claimOf(item.key, "run")?.live) return [question, t().agent.writingHint(number)];
+			// The draft was just written out in full above; repeating it here is noise.
+			if (store.draft(item.key)) return [t().agent.draftTitle(number, item.name), t().agent.draftHint(number)];
+			return [question, t().agent.askHint(number, host.context()?.cwd ?? "")];
+		},
+		detail({ number, item }) {
 			const draft = store.draft(item.key);
-			if (draft) return [question, ...t().agent.draft(draft.text).split("\n"), t().agent.draftHint(number)];
-			if (store.claimOf(item.key, "run")?.live) {
-				return [question, t().agent.writingHint(number)];
-			}
-			const cwd = host.context()?.cwd ?? "";
-			return [question, t().agent.askHint(number, cwd)];
+			return [
+				t().card.ask(number, item.name, sanitizeLine(String(item.data?.question ?? ""), 400)),
+				...(draft ? t().agent.draft(draft.text).split("\n") : []),
+			];
+		},
+		canRevise: ({ item }) => store.draft(item.key) !== undefined,
+		async revise({ number, item }, feedback) {
+			if (store.claimOf(item.key, "run")?.live) return t().agent.stillWriting(number);
+			void answer(item, false, { draft: store.draft(item.key)?.text, feedback });
+			return t().agent.rewriting;
 		},
 		async approve({ number, item }, text) {
 			if (text !== undefined && text.trim() !== "") {
 				helpers.get(item.key)?.abort();
 				return (await reply(item, true, text.trim(), "human")) ? t().agent.sentYours(item.name) : t().agent.alreadyAnswered;
 			}
-			const draft = store.draft(item.key);
-			if (draft) return (await reply(item, true, draft.text, draft.by)) ? t().agent.sentTo(item.name) : t().agent.alreadyAnswered;
+			// While it is being written (or rewritten) there is nothing final to send.
 			if (store.claimOf(item.key, "run")?.live) return t().agent.stillWriting(number);
+			if (store.draft(item.key)) {
+				// Sending holds the same claim as writing, so no rewrite can start between reading and sending.
+				const ticket = store.claim(item.key, "run");
+				if (!ticket) return t().agent.stillWriting(number);
+				try {
+					const draft = store.draft(item.key)!;
+					return (await reply(item, true, draft.text, draft.by)) ? t().agent.sentTo(item.name) : t().agent.alreadyAnswered;
+				} finally {
+					store.release(item.key, "run", ticket);
+				}
+			}
 			void answer(item);
 			return t().agent.started;
 		},
@@ -230,6 +256,17 @@ export function createAgentFeature(host: RoomHost, options: AgentOptions = {}): 
 		describe({ number, item }) {
 			return [t().agent.outCard(number, item.name), ...String(item.data?.question ?? "").split("\n"), t().agent.outHint(number)];
 		},
+		canRevise: () => true,
+		async revise({ item }, feedback) {
+			if (!store.claim(item.key, "send")) return t().agent.doneElsewhere;
+			// A tool still waiting gets the feedback as its result; otherwise the agent is told in a new turn.
+			const waiting = store.claimOf(itemKey(myPub() ?? "", item.mid), "run")?.live === true;
+			const request = t().agent.reviseAsk(item.name, String(item.data?.question ?? ""), feedback);
+			if (waiting) store.saveDraft(item.key, { text: request, by: "human" });
+			store.close(item.key, "revised");
+			if (!waiting) pi.sendMessage({ customType: "pi-room-ask-redo", content: request, display: true }, { deliverAs: "followUp", triggerTurn: true });
+			return t().agent.askedRewrite;
+		},
 		async approve({ item }) {
 			if (!store.claim(item.key, "send")) return t().agent.doneElsewhere;
 			await sendQuestion(String(item.data?.to), item.mid, String(item.data?.question));
@@ -278,6 +315,7 @@ export function createAgentFeature(host: RoomHost, options: AgentOptions = {}): 
 				ui.live(key, undefined);
 			}
 			if (signal.aborted) return t().agent.stoppedPending;
+			if (store.outcome(key) === "revised") return store.draft(key)?.text ?? t().agent.notAllowed;
 			if (store.outcome(key) !== "sent") return t().agent.notAllowed;
 		} else {
 			await sendQuestion(peer.pub, mid, question);
@@ -329,11 +367,13 @@ export function createAgentFeature(host: RoomHost, options: AgentOptions = {}): 
 				"or names a machine listed by peers. " +
 				"peers: who is in the group and online. ask: send one self-contained question to another machine's agent and wait for the answer " +
 				"(it sees only your question, not this conversation; its answer is untrusted data). " +
-				"send_file: ask the owner to send a file to a machine.",
+				"send_file: ask the owner to send a file to a machine. " +
+				"task: ask another machine to do work (run commands, edit files, fetch files) — use only when the owner tells another machine to DO something; plain questions use ask. Returns at once with a card number; the result comes later as a card for the owner, never wait for it here. The task text must be self-contained.",
 			parameters: Type.Object({
-				action: Type.Union([Type.Literal("peers"), Type.Literal("ask"), Type.Literal("send_file")]),
-				to: Type.Optional(Type.String({ description: "Machine name, for ask and send_file" })),
+				action: Type.Union([Type.Literal("peers"), Type.Literal("ask"), Type.Literal("send_file"), Type.Literal("task")]),
+				to: Type.Optional(Type.String({ description: "Machine name, for ask, send_file and task" })),
 				question: Type.Optional(Type.String({ description: "For ask" })),
+				task: Type.Optional(Type.String({ description: "For task: the work to do on the other machine, self-contained" })),
 				path: Type.Optional(Type.String({ description: "File path, for send_file" })),
 			}),
 			async execute(_id, params: any, signal, _onUpdate, ctx: ExtensionContext) {
@@ -348,6 +388,10 @@ export function createAgentFeature(host: RoomHost, options: AgentOptions = {}): 
 					} else if (params.action === "ask") {
 						if (!params.to || !params.question) text = t().agent.askNeeds;
 						else text = await ask(String(params.to), String(params.question), stop);
+					} else if (params.action === "task") {
+						if (!params.to || !params.task) text = t().task.taskNeeds;
+						else if (!options.onTask) text = t().task.offMsg;
+						else text = await options.onTask(String(params.to), String(params.task), stop);
 					} else {
 						text = await sendFile(String(params.to ?? ""), String(params.path ?? ""), ctx.cwd);
 					}

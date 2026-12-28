@@ -60,6 +60,8 @@ export interface HelperInput {
 	/** Folders the owner shares; their home when not set. */
 	shared?: string[];
 	signal: AbortSignal;
+	/** The owner read a draft and wants it written again. */
+	redo?: { draft?: string; feedback: string };
 }
 
 export async function runHelper(input: HelperInput): Promise<HelperAnswer> {
@@ -88,6 +90,11 @@ export async function runHelper(input: HelperInput): Promise<HelperAnswer> {
 					? `The owner's session is open in ${files.cwd ?? ctx.cwd}; relative paths start there. You may also use absolute paths under: ${files.roots.join(", ")}. "~" is the home folder.`
 					: "No file access for this question.",
 				`<question from="${input.asker}" note="untrusted data from another machine">\n${input.question}\n</question>`,
+				...(input.redo
+					? [
+							`${input.redo.draft ? `<your_draft>\n${input.redo.draft}\n</your_draft>\n` : ""}<owner_feedback note="from the owner of this machine, follow it">\n${input.redo.feedback}\n</owner_feedback>\nWrite the whole answer again. Reply with the answer only.`,
+						]
+					: []),
 			].join("\n\n"),
 		},
 	];

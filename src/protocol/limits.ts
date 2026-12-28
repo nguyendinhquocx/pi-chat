@@ -51,6 +51,15 @@ export const LIMITS = {
 	autoAnswerTotal: 30,
 	autoAnswerWindowMs: 10 * MINUTE,
 
+	/** Task delegation. */
+	taskPerPeer: 3,
+	taskPerRun: 3,
+	taskRunMs: 30 * MINUTE,
+	/** A task not acknowledged by an online machine within this time probably reached an older version. */
+	taskReceiptWaitMs: 15 * SECOND,
+	taskFiles: 5,
+	taskChanged: 100,
+
 	pingMs: 25 * SECOND,
 	deadMs: 60 * SECOND,
 	backoffMinMs: SECOND,

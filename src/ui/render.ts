@@ -11,6 +11,10 @@ import type { ApprovalKey, OutStatus } from "../store/store.ts";
 export const fit = (line: string, width: number): string =>
 	width > 0 ? truncateToWidth(line, width) : line;
 
+/** Wrap (never truncate) one line to the terminal width; task cards use this. */
+export const wrapLine = (line: string, width: number): string[] =>
+	wrapTextWithAnsi(line, Math.max(8, width));
+
 export const fmtTime = (ts: number): string => {
 	const date = new Date(ts);
 	return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;

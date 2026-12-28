@@ -169,9 +169,39 @@ export interface CardHandler {
 	/** Lines shown above the editor while the card waits, including how to answer it. */
 	describe(card: Card): string[];
 	/** `/ok <n> [text]`. Returns what to tell the owner. Must claim its step before acting. */
-	approve(card: Card, text?: string): Promise<string | undefined>;
+	approve(card: Card, text?: string, opts?: { cwd?: string }): Promise<string | undefined>;
 	/** `/no <n>`. */
 	deny(card: Card): Promise<string | undefined>;
+	/** Extra choices in the pending-requests screen; the UI maps them to approve/deny/approveFolder. */
+	pendingActions?(card: Card): { label: string; action: "approve" | "deny" | "approveFolder" | "view" | "revise" }[] | undefined;
+	/** `/r <n> <feedback>`: let the agent write it again. Returns what to tell the owner. */
+	revise?(card: Card, feedback: string): Promise<string | undefined>;
+	/** True when there is something for `/r` to rewrite now. */
+	canRevise?(card: Card): boolean;
+	/** The whole content, for the pending-requests screen; cards above the editor stay short. */
+	detail?(card: Card): string[];
+	/** Write the whole text of the card into the history. */
+	view?(card: Card): void;
+	/** Shown instead of the generic "done elsewhere" when /ok or /no names an already-closed card. */
+	closedMessage?(card: Card): string | undefined;
+}
+
+export interface TaskSendResult {
+	text: string;
+	level?: "info" | "warning" | "error";
+}
+
+/** Operations the task feature exposes to the `/t` command, the menu toggle and the `chat` tool. */
+export interface TaskOps {
+	enabled(): boolean;
+	setEnabled(on: boolean): void;
+	/** The owner typed `/t …`: send at once. */
+	sendHuman(toName: string, text: string): Promise<TaskSendResult>;
+	/** The agent used `chat` action `task`: card first, sends nothing yet, returns at once. */
+	createFromAgent(toName: string, text: string, signal?: AbortSignal): Promise<string>;
+	cancelSent(mid: string): Promise<void>;
+	/** Machine picker + editor + cancel list behind "Giao một việc". */
+	assignFlow(): Promise<void | "close">;
 }
 
 export interface MenuEntry {
@@ -185,6 +215,8 @@ export interface MenuEntry {
 
 export interface Feature {
 	cards?: CardHandler[];
+	/** Task delegation operations, when this feature implements them. */
+	tasks?: TaskOps;
 	/** Kinds this feature reacts to when a new item arrives in the active window. */
 	onItem?(item: Item): void | Promise<void>;
 	menu?: MenuEntry[];
